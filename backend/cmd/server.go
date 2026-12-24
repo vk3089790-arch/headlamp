@@ -164,12 +164,13 @@ func buildTelemetryConfig(conf *config.Config) config.Config {
 	}
 }
 
-// setupKubeConfigStoreWatcher sets up a listener on the kubeConfigStore to sync watchers
-// and clean up port-forwards when kubeconfig contexts change.
+// setupKubeConfigStoreWatcher sets up a listener on the kubeConfigStore to sync watchers,
+// port-forwards, and multiplexer subscriptions when kubeconfig contexts change.
 func setupKubeConfigStoreWatcher(
 	kubeConfigStore kubeconfig.ContextStore,
 	authCache *k8cache.ClientsetCache,
 	sessions cache.Cache[interface{}],
+	multiplexer *Multiplexer,
 ) {
 	var (
 		syncTimer  *time.Timer
@@ -216,6 +217,7 @@ func setupKubeConfigStoreWatcher(
 
 			k8cache.SyncWatchers(k8sResponseCache, authCache, active)
 			portforward.SyncStoredContexts(sessions, activeContextNames)
+			multiplexer.SyncStoredContexts(activeContextNames)
 		})
 	})
 }
@@ -260,9 +262,8 @@ func createHeadlampConfig(conf *config.Config) *HeadlampConfig {
 
 	authCache := k8cache.NewClientsetCache(cacheOptions...)
 	kubeConfigStore := kubeconfig.NewContextStore()
-	setupKubeConfigStoreWatcher(kubeConfigStore, authCache, cache)
-
 	multiplexer := NewMultiplexer(kubeConfigStore, conf.InCluster && conf.UnsafeUseServiceAccountToken)
+	setupKubeConfigStoreWatcher(kubeConfigStore, authCache, cache, multiplexer)
 
 	cfg := &headlampconfig.HeadlampConfig{
 		HeadlampCFG:               buildHeadlampCFG(conf, kubeConfigStore),

@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/auth"
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/cache"
+	"github.com/kubernetes-sigs/headlamp/backend/pkg/k8cache"
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/kubeconfig"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/tools/clientcmd/api"
@@ -926,4 +927,215 @@ func TestMultiplexerWatchProtocolPreservesBackendTokenBoundary(t *testing.T) {
 			require.NotContains(t, response.Header.Get("Sec-WebSocket-Protocol"), desktopToken)
 		})
 	}
+}
+
+func newContextRemovalTestUpstream(t *testing.T) *httptest.Server {
+	t.Helper()
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+
+		t.Cleanup(func() { _ = ws.Close() })
+
+		_ = ws.WriteMessage(websocket.TextMessage,
+			[]byte(`{"type":"ADDED","object":{"metadata":{"resourceVersion":"10"}}}`))
+
+		for {
+			if _, _, readErr := ws.ReadMessage(); readErr != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	return upstream
+}
+
+func setupContextRemovalMultiplexer(t *testing.T, serverURL string) (
+	kubeconfig.ContextStore,
+	*Multiplexer,
+	*WSConnLock,
+	*kubeconfig.Context,
+) {
+	t.Helper()
+
+	store := kubeconfig.NewContextStore()
+	authCache := k8cache.NewClientsetCache()
+	sessions := cache.New[interface{}]()
+
+	t.Cleanup(func() { _ = sessions.Close() })
+
+	m := NewMultiplexer(store, false)
+	t.Cleanup(m.cleanupConnections)
+	setupKubeConfigStoreWatcher(store, authCache, sessions, m)
+
+	makeCtx := func(name string) *kubeconfig.Context {
+		return &kubeconfig.Context{
+			Name:    name,
+			Source:  kubeconfig.KubeConfig,
+			Cluster: &api.Cluster{Server: serverURL, InsecureSkipTLSVerify: true},
+		}
+	}
+
+	tempCtx, keptCtx := makeCtx("temp-cluster"), makeCtx("kept-cluster")
+
+	require.NoError(t, store.AddContext(tempCtx))
+	require.NoError(t, store.AddContext(keptCtx))
+	require.NoError(t, store.AddContextWithKeyAndTTL(&kubeconfig.Context{
+		Name:    statelessContextKey("stateless-cluster", "owner-1"),
+		Source:  kubeconfig.DynamicCluster,
+		OwnerID: "owner-1",
+		Cluster: &api.Cluster{Server: serverURL, InsecureSkipTLSVerify: true},
+	}, statelessContextKey("stateless-cluster", "owner-1"), time.Minute))
+
+	client, clientServer := createTestWebSocketConnection()
+	t.Cleanup(clientServer.Close)
+	t.Cleanup(func() { _ = client.Close() })
+	_ = pumpMultiplexerFrames(t, client.conn)
+
+	return store, m, client, keptCtx
+}
+
+func TestMultiplexerContextRemovalCleanup(t *testing.T) {
+	upstream := newContextRemovalTestUpstream(t)
+	store, m, client, keptCtx := setupContextRemovalMultiplexer(t, upstream.URL)
+
+	token := "owner"
+	openSub := func(clusterID, ownerID, query string) *Connection {
+		msg := Message{ClusterID: clusterID, Path: "/api/v1/pods", Query: query, Type: "REQUEST"}
+		conn, err := m.getOrCreateConnectionContextWithOwner(t.Context(), msg, ownerID, client, &token)
+		require.NoError(t, err)
+
+		return conn
+	}
+
+	tempConn := openSub("temp-cluster", "", "watch=1&cluster=temp")
+	keptConn := openSub("kept-cluster", "", "watch=1&cluster=kept")
+	statelessConn := openSub("stateless-cluster", "owner-1", "watch=1&cluster=stateless")
+	completedConn := openSub("temp-cluster", "", "cluster=temp-completed")
+	completedConn.closeTransport()
+	m.retainCompletedConnection(completedConn)
+
+	ticks, monitorDone := make(chan time.Time), make(chan struct{})
+
+	go func() {
+		defer close(monitorDone)
+
+		m.monitorConnectionWithHeartbeat(tempConn, ticks)
+	}()
+
+	replaced, err := store.ReplaceContext("kept-cluster", keptCtx, &kubeconfig.Context{
+		Name: "kept-cluster", Source: kubeconfig.KubeConfig,
+		Cluster: &api.Cluster{Server: upstream.URL, InsecureSkipTLSVerify: true},
+	})
+	require.NoError(t, err)
+	require.True(t, replaced)
+	require.NoError(t, store.RemoveContext("temp-cluster"))
+	require.Eventually(t, tempConn.IsClosed, 2*time.Second, 25*time.Millisecond)
+
+	select {
+	case <-monitorDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected temp-cluster monitor goroutine to terminate")
+	}
+
+	require.NotPanics(t, func() { m.SyncStoredContexts([]string{"kept-cluster"}) })
+
+	tempKey := m.createConnectionKey("temp-cluster", "/api/v1/pods", "", client, "watch=1&cluster=temp")
+	completedKey := m.createConnectionKey("temp-cluster", "/api/v1/pods", "", client, "cluster=temp-completed")
+
+	m.mutex.RLock()
+	_, activePresent := m.connections[tempKey]
+	_, completedPresent := m.completed[client][completedKey]
+	m.mutex.RUnlock()
+
+	require.False(t, activePresent)
+	require.False(t, completedPresent)
+	require.False(t, keptConn.IsClosed())
+	require.False(t, statelessConn.IsClosed())
+
+	_, reconnectErr := m.reconnect(tempConn, tempConn.Query, nil)
+	require.Error(t, reconnectErr)
+}
+
+func startBlockedDialTestServer(t *testing.T) (*httptest.Server, <-chan struct{}, func()) {
+	t.Helper()
+
+	dialStarted, releaseDial := make(chan struct{}), make(chan struct{})
+
+	var releaseOnce sync.Once
+
+	release := func() { releaseOnce.Do(func() { close(releaseDial) }) }
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(dialStarted)
+		<-releaseDial
+
+		if ws, err := upgrader.Upgrade(w, r, nil); err == nil {
+			_ = ws.Close()
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(release)
+
+	return upstream, dialStarted, release
+}
+
+func TestMultiplexerCancelsInFlightDialAndConcurrentStartOnContextRemoval(t *testing.T) {
+	upstream, dialStarted, release := startBlockedDialTestServer(t)
+
+	store := kubeconfig.NewContextStore()
+	require.NoError(t, store.AddContext(&kubeconfig.Context{
+		Name: "ephemeral", Source: kubeconfig.KubeConfig,
+		Cluster: &api.Cluster{Server: upstream.URL, InsecureSkipTLSVerify: true},
+	}))
+
+	m := NewMultiplexer(store, false)
+	t.Cleanup(m.cleanupConnections)
+
+	client, clientServer := createTestWebSocketConnection()
+	t.Cleanup(clientServer.Close)
+	t.Cleanup(func() { _ = client.Close() })
+
+	token, dialErrCh := "owner", make(chan error, 1)
+	msg := Message{ClusterID: "ephemeral", Path: "/api/v1/pods", Query: "watch=1", Type: "REQUEST"}
+
+	go func() {
+		_, err := m.getOrCreateConnectionContextWithOwner(t.Context(), msg, "", client, &token)
+		dialErrCh <- err
+	}()
+
+	select {
+	case <-dialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight dial did not reach upstream server")
+	}
+
+	require.NoError(t, store.RemoveContext("ephemeral"))
+	m.SyncStoredContexts(nil)
+
+	select {
+	case err := <-dialErrCh:
+		require.ErrorIs(t, err, errSubscriptionInactive)
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight dial did not cancel before server release")
+	}
+
+	release()
+
+	key := m.createConnectionKey("ephemeral", "/api/v1/pods", "", client, "watch=1")
+	orphan := m.createConnection("ephemeral", "", "/api/v1/pods", "watch=1", client, &token)
+	orphan.WSConn = client.conn
+	require.ErrorIs(t, m.startConnectionContext(t.Context(), key, orphan, nil), errSubscriptionInactive)
+
+	m.mutex.RLock()
+	_, exists := m.connections[key]
+	m.mutex.RUnlock()
+	require.False(t, exists)
 }

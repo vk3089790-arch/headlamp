@@ -262,7 +262,7 @@ func setupMockPortForwardWatcherTest(t *testing.T) (
 	t.Cleanup(func() { _ = sessions.Close() })
 
 	authCache := k8cache.NewClientsetCache()
-	setupKubeConfigStoreWatcher(store, authCache, sessions)
+	setupKubeConfigStoreWatcher(store, authCache, sessions, nil)
 
 	makeContext := func(name string) *kubeconfig.Context {
 		return &kubeconfig.Context{

@@ -765,6 +765,21 @@ func (m *Multiplexer) startConnectionContext(
 		return fmt.Errorf("subscription changed while connecting: %w", errSubscriptionInactive)
 	}
 
+	if conn.OwnerID == "" && m.kubeConfigStore != nil {
+		ctxKey := conn.watchContextKey
+		if ctxKey == "" {
+			ctxKey = key.clusterID
+		}
+
+		if stored, err := m.kubeConfigStore.GetContext(ctxKey); err != nil || stored == nil {
+			m.mutex.Unlock()
+
+			_ = conn.WSConn.Close()
+
+			return fmt.Errorf("context removed while connecting: %w", errSubscriptionInactive)
+		}
+	}
+
 	m.connections[key] = conn
 	m.forgetCompletedConnectionLocked(key)
 	m.mutex.Unlock()
@@ -1784,6 +1799,72 @@ func (m *Multiplexer) invalidateExpiredHandshake(client *WSConnLock, ownerID str
 
 	if client != nil && client.conn != nil {
 		_ = client.Close()
+	}
+}
+
+func storedContextRemovalTarget(key connectionKey, conn *Connection, active map[string]struct{}) bool {
+	if conn == nil || conn.OwnerID != "" {
+		return false
+	}
+
+	ctxKey := conn.watchContextKey
+	if ctxKey == "" {
+		ctxKey = key.clusterID
+	}
+
+	_, exists := active[ctxKey]
+
+	return !exists
+}
+
+// SyncStoredContexts closes and removes active and completed stored-context
+// multiplexer subscriptions whose context is no longer in activeContextKeys.
+// Stateless subscriptions (OwnerID != "") are preserved.
+func (m *Multiplexer) SyncStoredContexts(activeContextKeys []string) {
+	if m == nil {
+		return
+	}
+
+	active := make(map[string]struct{}, len(activeContextKeys))
+	for _, key := range activeContextKeys {
+		active[key] = struct{}{}
+	}
+
+	var toClose []*Connection
+
+	m.mutex.Lock()
+	for key, conn := range m.connections {
+		if !storedContextRemovalTarget(key, conn, active) {
+			continue
+		}
+
+		delete(m.connections, key)
+		m.forgetCompletedConnectionLocked(key)
+
+		conn.mu.Lock()
+		if conn.dialCancel != nil {
+			conn.dialCancel()
+		}
+		conn.mu.Unlock()
+
+		toClose = append(toClose, conn)
+	}
+
+	for client, entries := range m.completed {
+		for key, entry := range entries {
+			if storedContextRemovalTarget(key, entry.conn, active) {
+				delete(entries, key)
+			}
+		}
+
+		if len(entries) == 0 {
+			delete(m.completed, client)
+		}
+	}
+	m.mutex.Unlock()
+
+	for _, conn := range toClose {
+		conn.safeClose()
 	}
 }
 
